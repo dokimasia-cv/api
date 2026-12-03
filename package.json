@@ -1,0 +1,25 @@
+{
+  "name": "dokimasia-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dokimasia render API: JSON Resume in, PDF out, with rate limits and keys.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "start": "bun src/server.ts",
+    "keys": "bun src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@dokimasia/render": "file:../render",
+    "@react-pdf/renderer": "^4.9.2",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/react": "^19.3.3",
+    "typescript": "^6.0.3"
+  },
+  "packageManager": "bun@1.4.2"
+}
