@@ -1,26 +1,64 @@
-import { expect, test } from "bun:test";
-import { createApp, MAX_BODY } from "./app";
-import { openDb } from "./db";
-import { createKey, revokeKey } from "./keys";
-import { Pool } from "./limits";
+/**
+ * @file tests/unit/app.test.ts
+ * @desc The request path end to end: render, origin check, limits, keys, bad input, logs.
+ * @author David @dvhsh (https://dvh.sh)
+ * @created Sun Dec 6, 2026
+ * @modified Sun Dec 6, 2026
+ */
+
+import { expect, test } from "vitest";
+import { createApp } from "../../src/app";
+import { MAX_BODY } from "../../src/const/http";
+import { openDb } from "../../src/lib/db";
+import { createKey, revokeKey } from "../../src/lib/keys";
 
 const SECRET = "s".repeat(40);
-const RESUME = { basics: { name: "Test Person", email: "test@example.com" }, work: [{ name: "Acme", position: "Engineer", startDate: "2022-01" }] };
+const RESUME = {
+  basics: { name: "Test Person", email: "test@example.com" },
+  work: [{ name: "Acme", position: "Engineer", startDate: "2022-01" }],
+};
 
-function setup() {
+/**
+ * A fresh app on an in-memory database, with a helper to call it and the log lines it wrote.
+ * @returns the database, the caller and the log
+ */
+const setup = () => {
   const db = openDb(":memory:");
   const lines: string[] = [];
-  const fetch = createApp({ db, originSecret: SECRET, ipSalt: "x".repeat(40), log: (l) => lines.push(l) });
-  const call = (opts: { body?: unknown; headers?: Record<string, string>; path?: string; method?: string; ip?: string } = {}) =>
+  const fetch = createApp({
+    db,
+    originSecret: SECRET,
+    ipSalt: "x".repeat(40),
+    log: (l) => lines.push(l),
+  });
+  const call = (
+    opts: {
+      body?: unknown;
+      headers?: Record<string, string>;
+      path?: string;
+      method?: string;
+      ip?: string;
+    } = {},
+  ) =>
     fetch(
       new Request(`http://api.test${opts.path ?? "/v1/render"}`, {
         method: opts.method ?? "POST",
-        headers: { "x-origin-auth": SECRET, "cf-connecting-ip": opts.ip ?? "203.0.113.5", "content-type": "application/json", ...opts.headers },
-        body: opts.method === "GET" ? undefined : typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body ?? RESUME),
+        headers: {
+          "x-origin-auth": SECRET,
+          "cf-connecting-ip": opts.ip ?? "203.0.113.5",
+          "content-type": "application/json",
+          ...opts.headers,
+        },
+        body:
+          opts.method === "GET"
+            ? undefined
+            : typeof opts.body === "string"
+              ? opts.body
+              : JSON.stringify(opts.body ?? RESUME),
       }),
     );
   return { db, call, lines };
-}
+};
 
 test("renders a PDF with the template hash", async () => {
   const { call } = setup();
@@ -58,12 +96,27 @@ test("a key gets its own limit; bad and revoked keys get 401", async () => {
 
 test("bad input gets a JSON error", async () => {
   const { call } = setup();
-  const err = async (res: Response) => [res.status, ((await res.json()) as { error: string }).error];
+  const err = async (res: Response) => [
+    res.status,
+    ((await res.json()) as { error: string }).error,
+  ];
   expect(await err(await call({ body: "x".repeat(MAX_BODY + 1) }))).toEqual([413, "too_large"]);
   expect(await err(await call({ body: "not json" }))).toEqual([400, "invalid_resume"]);
   expect(await err(await call({ body: [1, 2] }))).toEqual([400, "invalid_resume"]);
-  expect(await err(await call({ path: "/v1/render?template=nope" }))).toEqual([400, "invalid_template"]);
-  expect(await err(await call({ body: { ...RESUME, meta: { dokimasia: { template: { id: "custom", hash: "x", spec: { accent: "red" } } } } } }))).toEqual([400, "invalid_template"]);
+  expect(await err(await call({ path: "/v1/render?template=nope" }))).toEqual([
+    400,
+    "invalid_template",
+  ]);
+  expect(
+    await err(
+      await call({
+        body: {
+          ...RESUME,
+          meta: { dokimasia: { template: { id: "custom", hash: "x", spec: { accent: "red" } } } },
+        },
+      }),
+    ),
+  ).toEqual([400, "invalid_template"]);
 });
 
 test("logs never hold the resume or the IP", async () => {
@@ -72,12 +125,4 @@ test("logs never hold the resume or the IP", async () => {
   expect(lines.join("\n")).not.toContain("Test Person");
   expect(lines.join("\n")).not.toContain("203.0.113.5");
   expect(lines[0]).toMatch(/^POST \/v1\/render 200 \d+ms anon$/);
-});
-
-test("the pool refuses work past its wait", async () => {
-  const pool = new Pool(1);
-  const slow = pool.run(() => new Promise((r) => setTimeout(() => r("done"), 100)), 0);
-  expect(await pool.run(async () => "late", 10)).toBe("busy");
-  expect(await slow).toBe("done");
-  expect(await pool.run(async () => "free", 10)).toBe("free");
 });

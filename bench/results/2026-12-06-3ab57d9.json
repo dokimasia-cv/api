@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-06T23:53:21.394Z",
+  "sha": "3ab57d9",
+  "bun": "1.4.2",
+  "runs": 30,
+  "result": {
+    "cold_start_ms": 80.5,
+    "render_first_ms": 41.6,
+    "render_p50_ms": 4.7,
+    "render_p95_ms": 10.4,
+    "render_mean_ms": 5.3,
+    "templates_ms": 0.2,
+    "load_wall_s": 0.1,
+    "load_renders_per_s": 220,
+    "load_busy": 0,
+    "rss_mb": 255.5,
+    "tests": 9,
+    "tests_s": 0.4
+  }
+}

@@ -1,131 +1,207 @@
+/**
+ * @file src/app.ts
+ * @desc The whole request path: origin check, key, rate limit, body cap, template, render.
+ *       Returns a fetch handler; server.ts only reads env and starts it.
+ * @author David @dvhsh (https://dvh.sh)
+ * @created Sun Dec 6, 2026
+ * @modified Sun Dec 6, 2026
+ */
+
 import type { Database } from "bun:sqlite";
-import { parseResume, parseTemplate, PRESETS, renderPdf, templateHash, templateOf, type Template } from "@dokimasia/render";
-import { findKey, sha256, type Key } from "./keys";
-import { ANON, Pool, take } from "./limits";
+import {
+  PRESETS,
+  parseResume,
+  parseTemplate,
+  type Resume,
+  renderPdf,
+  type Template,
+  templateHash,
+  templateOf,
+} from "@dokimasia/render";
+import { type Fail, HEADERS, MAX_BODY } from "./const/http";
+import { ANON, BUSY_RETRY_S, type Limit, POOL, POOL_WAIT_MS } from "./const/limits";
+import { findKey, type Key } from "./lib/keys";
+import { take } from "./lib/limits";
+import { Pool } from "./lib/pool";
+import { readBody } from "./lib/utils/body";
+import { same, sha256 } from "./lib/utils/crypto";
 
-export const MAX_BODY = 256 * 1024;
-
+/** What createApp needs. */
 export type Config = {
   db: Database;
   /** Cloudflare adds this header; requests without it didn't come through Cloudflare. */
   originSecret: string;
   /** Salt for hashing client IPs, so raw IPs are never stored. */
   ipSalt: string;
+  /** Where log lines go; console.log by default. */
   log?: (line: string) => void;
+  /** The renderer; @dokimasia/render's by default. */
   render?: typeof renderPdf;
 };
 
-type Fail = "too_large" | "invalid_resume" | "invalid_template" | "rate_limited" | "unauthorized" | "busy" | "not_found" | "forbidden" | "bad_request" | "internal";
+/** A response and who it was for, as the log line names them. */
+type Handled = { res: Response; who: string };
 
-const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
-const fail = (status: number, error: Fail, extra: Record<string, string> = {}) =>
+/** The caller of a render: the key, if any, and the limit that applies. */
+type Caller = { key: Key | null; who: string; label: string; limit: Limit };
+
+/**
+ * A JSON error response.
+ * @param status - the HTTP status
+ * @param error - the error code
+ * @param extra - more headers
+ * @returns the response
+ */
+const fail = (status: number, error: Fail, extra: Record<string, string> = {}): Response =>
   Response.json({ error }, { status, headers: { ...HEADERS, ...extra } });
 
-// Constant-time compare, so the secret can't be guessed a byte at a time.
-function same(a: string, b: string): boolean {
-  const x = new TextEncoder().encode(a);
-  const y = new TextEncoder().encode(b);
-  let d = x.length ^ y.length;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x[i] ?? 0) ^ (y[i] ?? 0);
-  return d === 0;
-}
+/**
+ * The preset list for GET /v1/templates.
+ * @returns the response, cacheable for an hour
+ */
+const templates = async (): Promise<Response> => {
+  const list = await Promise.all(
+    Object.values(PRESETS).map(async (t) => ({
+      id: t.id,
+      name: t.name,
+      for: t.for,
+      hash: await templateHash(t),
+    })),
+  );
+  return Response.json(list, { headers: { ...HEADERS, "cache-control": "public, max-age=3600" } });
+};
 
-async function readBody(req: Request): Promise<string | "too_large"> {
-  const declared = Number(req.headers.get("content-length") ?? 0);
-  if (declared > MAX_BODY) return "too_large";
-  const reader = req.body?.getReader();
-  if (!reader) return "";
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > MAX_BODY) {
-      await reader.cancel();
-      return "too_large";
-    }
-    parts.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(parts));
-}
+/**
+ * Pick the template: ?template=<preset> wins, else a spec or id in the resume's meta, else the
+ * default for its document type.
+ * @param asked - the query parameter
+ * @param resume - the parsed resume
+ * @returns the template, or null when the one asked for is unknown or invalid
+ */
+const pickTemplate = (asked: string | null, resume: Resume): Template | null => {
+  if (asked) return Object.hasOwn(PRESETS, asked) ? PRESETS[asked] : null;
+  const spec = resume.meta?.dokimasia?.template?.spec;
+  if (spec !== undefined && !parseTemplate(spec)) return null;
+  return templateOf(resume);
+};
 
-export function createApp(cfg: Config) {
-  const global = new Pool(6);
-  const anonPool = new Pool(2);
+/**
+ * Build the fetch handler.
+ * @param cfg - database, secrets and optional hooks
+ * @returns a fetch handler for Bun.serve
+ */
+export const createApp = (cfg: Config): ((req: Request) => Promise<Response>) => {
+  const global = new Pool(POOL.global);
+  const anonPool = new Pool(POOL.anon);
   const keyPools = new Map<string, Pool>();
   const render = cfg.render ?? renderPdf;
-  const log = cfg.log ?? ((l: string) => console.log(l));
+  const log = cfg.log ?? ((line: string) => console.log(line));
 
-  async function handle(req: Request): Promise<{ res: Response; who: string }> {
-    const url = new URL(req.url);
-    if (url.pathname === "/health") return { res: new Response("ok", { headers: HEADERS }), who: "-" };
-
-    // Only Cloudflare knows the secret, so only then is CF-Connecting-IP the real client.
-    if (!same(req.headers.get("x-origin-auth") ?? "", cfg.originSecret)) return { res: fail(403, "forbidden"), who: "-" };
-
-    if (url.pathname === "/v1/templates" && req.method === "GET") {
-      const list = await Promise.all(Object.values(PRESETS).map(async (t) => ({ id: t.id, name: t.name, for: t.for, hash: await templateHash(t) })));
-      return { res: Response.json(list, { headers: { ...HEADERS, "cache-control": "public, max-age=3600" } }), who: "-" };
-    }
-    if (url.pathname !== "/v1/render") return { res: fail(404, "not_found"), who: "-" };
-    if (req.method !== "POST") return { res: fail(405, "bad_request", { allow: "POST" }), who: "-" };
-
-    // A key, if sent, must be valid: a typo shouldn't quietly fall back to the anonymous limit.
+  /**
+   * Work out who is calling. A key, if sent, must be valid: a typo shouldn't quietly fall back
+   * to the anonymous limit.
+   * @param req - the request
+   * @returns the caller, or null for a bad key
+   */
+  const identify = async (req: Request): Promise<Caller | null> => {
     const auth = req.headers.get("authorization");
-    let key: Key | null = null;
     if (auth) {
-      const token = auth.match(/^Bearer (\S+)$/)?.[1] ?? "";
-      key = await findKey(cfg.db, token);
-      if (!key) return { res: fail(401, "unauthorized", { "www-authenticate": "Bearer" }), who: "bad-key" };
+      const key = await findKey(cfg.db, auth.match(/^Bearer (\S+)$/)?.[1] ?? "");
+      if (!key) return null;
+      const limit = { perMinute: key.per_minute, perDay: key.per_day };
+      return { key, who: `key:${key.id}`, label: key.label, limit };
     }
     const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
-    const who = key ? `key:${key.id}` : `ip:${(await sha256(`${cfg.ipSalt}:${ip}`)).slice(0, 32)}`;
-    const label = key ? key.label : "anon";
-    const limit = key ? { perMinute: key.per_minute, perDay: key.per_day } : ANON;
+    const hash = (await sha256(`${cfg.ipSalt}:${ip}`)).slice(0, 32);
+    return { key: null, who: `ip:${hash}`, label: "anon", limit: ANON };
+  };
 
-    const { retryAfter, remaining } = take(cfg.db, who, limit);
-    const rate = { "ratelimit-limit": String(limit.perMinute), "ratelimit-remaining": String(Math.max(0, remaining)) };
-    if (retryAfter) return { res: fail(429, "rate_limited", { ...rate, "retry-after": String(retryAfter) }), who: label };
+  /**
+   * The pool a caller's renders wait in: one per key, one shared by anonymous callers.
+   * @param key - the caller's key
+   * @returns the pool
+   */
+  const poolFor = (key: Key | null): Pool => {
+    if (!key) return anonPool;
+    let pool = keyPools.get(key.id);
+    if (!pool) keyPools.set(key.id, (pool = new Pool(POOL.perKey)));
+    return pool;
+  };
 
-    const body = await readBody(req);
-    if (body === "too_large") return { res: fail(413, "too_large"), who: label };
+  /**
+   * POST /v1/render for a known caller.
+   * @param req - the request
+   * @param url - its parsed URL
+   * @param caller - who is calling
+   * @returns the PDF or an error
+   */
+  const renderRoute = async (req: Request, url: URL, caller: Caller): Promise<Response> => {
+    const { retryAfter, remaining } = take(cfg.db, caller.who, caller.limit);
+    const rate = {
+      "ratelimit-limit": String(caller.limit.perMinute),
+      "ratelimit-remaining": String(Math.max(0, remaining)),
+    };
+    if (retryAfter)
+      return fail(429, "rate_limited", { ...rate, "retry-after": String(retryAfter) });
+
+    const body = await readBody(req, MAX_BODY);
+    if (body === "too_large") return fail(413, "too_large");
     let json: unknown;
     try {
       json = JSON.parse(body);
     } catch {
-      return { res: fail(400, "invalid_resume"), who: label };
+      return fail(400, "invalid_resume");
     }
     const resume = parseResume(json);
-    if (!resume) return { res: fail(400, "invalid_resume"), who: label };
+    if (!resume) return fail(400, "invalid_resume");
+    const template = pickTemplate(url.searchParams.get("template"), resume);
+    if (!template) return fail(400, "invalid_template");
 
-    // ?template=<preset> wins; else a spec or id in the resume's meta; else the default for its type.
-    const asked = url.searchParams.get("template");
-    let template: Template;
-    if (asked) {
-      if (!Object.hasOwn(PRESETS, asked)) return { res: fail(400, "invalid_template"), who: label };
-      template = PRESETS[asked];
-    } else {
-      const spec = resume.meta?.dokimasia?.template?.spec;
-      if (spec !== undefined && !parseTemplate(spec)) return { res: fail(400, "invalid_template"), who: label };
-      template = templateOf(resume);
-    }
-
-    const pool = key ? (keyPools.get(key.id) ?? keyPools.set(key.id, new Pool(4)).get(key.id)!) : anonPool;
-    const out = await pool.run(() => global.run(() => render(resume, template), 5000), 5000);
+    const out = await poolFor(caller.key).run(
+      () => global.run(() => render(resume, template), POOL_WAIT_MS),
+      POOL_WAIT_MS,
+    );
     // Either pool refusing comes back as "busy".
-    if (typeof out === "string") return { res: fail(503, "busy", { "retry-after": "5" }), who: label };
+    if (out === "busy") return fail(503, "busy", { "retry-after": String(BUSY_RETRY_S) });
     const pdf = new Blob([out as Uint8Array<ArrayBuffer>], { type: "application/pdf" });
-    return {
-      res: new Response(pdf, {
-        headers: { ...HEADERS, ...rate, "content-type": "application/pdf", "content-disposition": 'inline; filename="resume.pdf"', "dokimasia-template-hash": await templateHash(template) },
-      }),
-      who: label,
-    };
-  }
+    return new Response(pdf, {
+      headers: {
+        ...HEADERS,
+        ...rate,
+        "content-type": "application/pdf",
+        "content-disposition": 'inline; filename="resume.pdf"',
+        "dokimasia-template-hash": await templateHash(template),
+      },
+    });
+  };
+
+  /**
+   * Route a request.
+   * @param req - the request
+   * @returns the response and who it was for
+   */
+  const handle = async (req: Request): Promise<Handled> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/health")
+      return { res: new Response("ok", { headers: HEADERS }), who: "-" };
+
+    // Only Cloudflare knows the secret, so only then is CF-Connecting-IP the real client.
+    if (!same(req.headers.get("x-origin-auth") ?? "", cfg.originSecret))
+      return { res: fail(403, "forbidden"), who: "-" };
+    if (url.pathname === "/v1/templates" && req.method === "GET")
+      return { res: await templates(), who: "-" };
+    if (url.pathname !== "/v1/render") return { res: fail(404, "not_found"), who: "-" };
+    if (req.method !== "POST")
+      return { res: fail(405, "bad_request", { allow: "POST" }), who: "-" };
+
+    const caller = await identify(req);
+    if (!caller)
+      return { res: fail(401, "unauthorized", { "www-authenticate": "Bearer" }), who: "bad-key" };
+    return { res: await renderRoute(req, url, caller), who: caller.label };
+  };
 
   // Logs method, path, status, time and who (key label or "anon"). Never bodies, never IPs.
-  return async function fetch(req: Request): Promise<Response> {
+  return async (req: Request): Promise<Response> => {
     const start = performance.now();
     let res: Response;
     let who = "-";
@@ -134,7 +210,8 @@ export function createApp(cfg: Config) {
     } catch {
       res = fail(500, "internal");
     }
-    log(`${req.method} ${new URL(req.url).pathname} ${res.status} ${Math.round(performance.now() - start)}ms ${who}`);
+    const ms = Math.round(performance.now() - start);
+    log(`${req.method} ${new URL(req.url).pathname} ${res.status} ${ms}ms ${who}`);
     return res;
   };
-}
+};

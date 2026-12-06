@@ -1,9 +1,20 @@
+/**
+ * @file src/lib/db.ts
+ * @desc Opens the SQLite file that holds the keys and the rate counters. One process on one\n *       server, so nothing more is needed.
+ * @author David @dvhsh (https://dvh.sh)
+ * @created Sun Dec 6, 2026
+ * @modified Sun Dec 6, 2026
+ */
+
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 
-// One SQLite file holds the keys and the rate counters. One process on one server,
-// so nothing more is needed.
-export function openDb(path = `${process.env.DATA_DIR ?? "./data"}/api.db`): Database {
+/**
+ * Open the database, creating the file, its folder and the tables when missing.
+ * @param path - the file, or ":memory:"; defaults to $DATA_DIR/api.db
+ * @returns the open database
+ */
+export const openDb = (path = `${process.env.DATA_DIR ?? "./data"}/api.db`): Database => {
   if (path !== ":memory:") mkdirSync(path.replace(/\/[^/]+$/, ""), { recursive: true });
   const db = new Database(path, { create: true, strict: true });
   db.exec(`
@@ -26,4 +37,4 @@ export function openDb(path = `${process.env.DATA_DIR ?? "./data"}/api.db`): Dat
     );
   `);
   return db;
-}
+};
