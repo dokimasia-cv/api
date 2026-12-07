@@ -15,7 +15,7 @@
     "bench": "bun scripts/bench.ts"
   },
   "dependencies": {
-    "@dokimasia/render": "^0.1.0",
+    "@dokimasia/render": "^0.4.0",
     "@react-pdf/renderer": "^4.9.2",
     "react": "19.3.1"
   },

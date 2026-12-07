@@ -18,6 +18,7 @@ import {
   templateHash,
   templateOf,
 } from "@dokimasia/render";
+import { DATES } from "./const/dates";
 import { type Fail, HEADERS, MAX_BODY } from "./const/http";
 import { ANON, BUSY_RETRY_S, type Limit, POOL, POOL_WAIT_MS } from "./const/limits";
 import { findKey, type Key } from "./lib/keys";
@@ -156,9 +157,12 @@ export const createApp = (cfg: Config): ((req: Request) => Promise<Response>) =>
     if (!resume) return fail(400, "invalid_resume");
     const template = pickTemplate(url.searchParams.get("template"), resume);
     if (!template) return fail(400, "invalid_template");
+    // Dates in the resume's language: ?lang=<code>, else the one the site recorded, else English.
+    const lang = url.searchParams.get("lang") ?? resume.meta?.dokimasia?.language;
+    const dates = typeof lang === "string" && Object.hasOwn(DATES, lang) ? DATES[lang] : DATES.en;
 
     const out = await poolFor(caller.key).run(
-      () => global.run(() => render(resume, template), POOL_WAIT_MS),
+      () => global.run(() => render(resume, template, { dates }), POOL_WAIT_MS),
       POOL_WAIT_MS,
     );
     // Either pool refusing comes back as "busy".

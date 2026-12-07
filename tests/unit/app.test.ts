@@ -126,3 +126,30 @@ test("logs never hold the resume or the IP", async () => {
   expect(lines.join("\n")).not.toContain("203.0.113.5");
   expect(lines[0]).toMatch(/^POST \/v1\/render 200 \d+ms anon$/);
 });
+
+test("dates follow ?lang=, then the resume's recorded language, then English", async () => {
+  const seen: string[] = [];
+  const fetch = createApp({
+    db: openDb(":memory:"),
+    originSecret: SECRET,
+    ipSalt: "x".repeat(40),
+    log: () => {},
+    render: async (_r, _t, opts) => {
+      seen.push(opts?.dates?.present ?? "");
+      return new Uint8Array([37, 80, 68, 70]);
+    },
+  });
+  const post = (q: string, body: unknown) =>
+    fetch(
+      new Request(`http://api.test/v1/render${q}`, {
+        method: "POST",
+        headers: { "x-origin-auth": SECRET, "cf-connecting-ip": "203.0.113.9" },
+        body: JSON.stringify(body),
+      }),
+    );
+  const es = { ...RESUME, meta: { dokimasia: { language: "es" } } };
+  await post("?lang=de", es);
+  await post("", es);
+  await post("?lang=constructor", RESUME);
+  expect(seen).toEqual(["heute", "actualidad", "Present"]);
+});

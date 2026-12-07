@@ -12,7 +12,7 @@ curl -X POST "https://api.dokimasia.cc/v1/render?template=modern" \
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/v1/render` | Body: a JSON Resume, up to 256 KB. Template: `?template=<id>`, else `meta.dokimasia.template` in the resume, else the default for its `docType`. Returns `application/pdf` and a `Dokimasia-Template-Hash` header. |
+| `POST` | `/v1/render` | Body: a JSON Resume, up to 256 KB. Template: `?template=<id>`, else `meta.dokimasia.template` in the resume, else the default for its `docType`. Dates: `?lang=<code>` (en, es, fr, de, pt, it, nl), else `meta.dokimasia.language`, else English. Returns `application/pdf` and a `Dokimasia-Template-Hash` header. |
 | `GET` | `/v1/templates` | Preset ids, names, whether each is for resumes or CVs, and hashes. |
 
 Errors are JSON: `{ "error": "too_large" | "invalid_resume" | "invalid_template" | "rate_limited" | "unauthorized" | "not_found" | "bad_request" | "busy" }`.
